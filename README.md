@@ -3,6 +3,8 @@
 **Course:** CS 457 – Computer Networks
 **Author:** Cameron Will
 
+**Video walkthrough:** https://drive.google.com/file/d/1Ku5hrIpBtKfnlWedANtR_-k7kAXSOYTo/view?usp=sharing
+
 A two-player, turn-based Pokémon battle game played over TCP. One server and two
 terminal clients exchange newline-delimited JSON messages. Each player gets three
 random Gen 1 Pokémon at level 50. Both players pick a move every round, and the
