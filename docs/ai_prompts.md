@@ -11,6 +11,17 @@
 This file records the exact prompts used to guide AI tools on this project. It
 shows which parts of the design are mine and which parts the AI tool produced from them.
 
+> **File names:** for the final package (Sprint 5), the design documents were renamed
+> and moved to the repository root. The prompts below are recorded exactly as written,
+> so they use the names that were current at the time:
+>
+> | Name in the prompts | Current file |
+> |---|---|
+> | `sow_template.md` | [`sprint_0_sow.md`](../sprint_0_sow.md) |
+> | `docs/protocol_blueprint.md` | [`sprint_1_protocol.md`](../sprint_1_protocol.md) |
+> | `docs/fsm_specification.md` | [`sprint_1_fsm.md`](../sprint_1_fsm.md) |
+> | `docs/concurrency_design.md` | [`sprint_2_concurrency.md`](../sprint_2_concurrency.md) |
+
 ---
 
 ## 2. Design Ownership Statement
@@ -488,3 +499,152 @@ Don't commit. Summarize what you built and any deviations.
 - **Added a note under the `GAME_START` sample in the blueprint** saying that
   sample stat values are illustrative and the implementation computes level-50
   stats from base stats.
+
+---
+
+## 6. Sprint 5 Prompt – Disconnect / Reconnect and Final Package
+
+**Used to generate:** the reconnect changes to `server.py`, `client.py`, and `protocol.py`; the new tests in `tests/test_server.py`; the Sprint 5 updates to `sprint_1_protocol.md`, `sprint_1_fsm.md`, and `sprint_2_concurrency.md`; the file renames; `README.md`; and this section of `docs/ai_prompts.md`
+**Constraint goal:** add stateful disconnect/reconnect without breaking the existing
+protocol, FSM, threading model, or `game_lock` rules. The only new protocol elements
+are `STATE_RESUME` and the optional `STATE_UPDATE.notice`.
+
+**Design ownership:** I made these decisions **before I wrote the prompt below**:
+
+- the 60-second grace period (`RECONNECT_GRACE_SECONDS`, a `threading.Timer` whose
+  callback takes `game_lock`),
+- name-based rejoin (a `CONNECT` with the same `player_name` takes back the seat),
+- the `STATE_RESUME` design (personalized like `GAME_START`, sent to both players,
+  carrying the full current state and a `notice`),
+- the Ctrl-C vs `q` split (only `q` sends `DISCONNECT` and forfeits; Ctrl-C and lost
+  connections are held for the grace period),
+- abandoning the game with no record change when both players drop.
+
+The AI's job was to implement and document those decisions, not to make them.
+
+```text
+Sprint 5 for my CS 457 Gen 1 Pokémon battle simulator. Read docs/protocol_blueprint.md,
+docs/fsm_specification.md, docs/concurrency_design.md, server.py and client.py first.
+All design decisions below are mine; implement them exactly and keep everything
+consistent with the existing protocol, FSM, threading model and game_lock rules.
+
+=== TASK 1: Stateful disconnect / reconnect (mandatory) ===
+1. Abrupt drop mid-game = 0-byte recv (FIN), ConnectionResetError, BrokenPipeError,
+   ConnectionAbortedError, or a failed send, in any in-game state (GAME_START through
+   CHECK_WIN_DRAW). The server must NOT forfeit or clear state. Instead, under game_lock:
+   - mark that player TEMPORARILY_DISCONNECTED (per-player flag; keep their role,
+     team, HP, status, active Pokémon, readiness and any locked-in move),
+   - close the dead socket,
+   - start a grace timer: named constant RECONNECT_GRACE_SECONDS = 60, implemented
+     with threading.Timer whose callback acquires game_lock,
+   - send the opponent a STATE_UPDATE with a new optional field
+     "notice": "<name> disconnected. Waiting up to 60s for them to reconnect...".
+   - log: "[timestamp] <name> (<role>) TEMPORARILY_DISCONNECTED (<exception or EOF>);
+     game state preserved, grace timer 60s started".
+   The opponent may still lock in their move; the round only resolves when both
+   players are locked in, exactly as now.
+2. Reconnect: a CONNECT whose player_name matches a TEMPORARILY_DISCONNECTED player
+   in the running game re-attaches the new socket to that player, cancels the timer,
+   clears the flag, and sends a new message type STATE_RESUME to BOTH players.
+   STATE_RESUME (S→C, personalized like GAME_START): type, role, opponent_name,
+   your_team, opponent_team (full Pokemon objects with current HP/status), round,
+   active, awaiting, remaining, and "notice": "<name> reconnected. Resuming round N."
+   Log: "[timestamp] <name> RECONNECTED; sent STATE_RESUME (round N)".
+3. Grace expiry: if the timer fires and the player is still disconnected, apply the
+   existing forfeit path (GAME_OVER FORFEIT to the survivor, match record updated
+   once, CLEANUP, lobby rotation). Log it.
+4. If the second player also drops while the first is TEMPORARILY_DISCONNECTED,
+   abandon the game: cancel timers, CLEANUP, no record change. Log it.
+5. Graceful quit stays an immediate forfeit: DISCONNECT message → current behavior.
+6. Client changes: Ctrl-C and lost connections must NOT send DISCONNECT; just close
+   the socket and print "Connection closed. Re-run client.py with the same name
+   within 60 seconds to rejoin your game." Only typing "q" sends DISCONNECT.
+   On STATE_RESUME, show the notice and fully re-render the battle (both actives,
+   HP bars, remaining score, round), then prompt according to awaiting. Print any
+   STATE_UPDATE "notice" prominently.
+7. Keep all socket writes under game_lock and keep forfeit/abandon calls outside
+   the locked section exactly like the existing deferred-forfeit pattern.
+
+=== TASK 2: Docs ===
+- Protocol: add STATE_RESUME (direction, purpose, key table, sample payload) and the
+  optional STATE_UPDATE.notice field; add a Changelog line for Sprint 5.
+- FSM: add the TEMPORARILY_DISCONNECTED handling and the 60s grace / reconnect /
+  expiry transitions to the Mermaid stateDiagram-v2 and the walkthrough, and update
+  the edge-case table (disconnect now holds state; DISCONNECT message still forfeits).
+  Keep the Mermaid syntax conservative so it renders on GitHub.
+- Concurrency: add the grace timer thread to the thread table and lock rules, and
+  add a race scenario: reconnect arriving at the same moment the timer fires.
+- Add a Mermaid sequenceDiagram for disconnect → notice → reconnect → STATE_RESUME.
+- docs/ai_prompts.md: add a "Sprint 5 Prompt" section with this exact prompt and an
+  ownership note (the grace period, name-based rejoin, STATE_RESUME design, and the
+  Ctrl-C vs q split were my decisions).
+
+=== TASK 3: Final-package file names (use git mv, then fix every link) ===
+  sow_template.md            -> sprint_0_sow.md
+  docs/protocol_blueprint.md -> sprint_1_protocol.md
+  docs/fsm_specification.md  -> sprint_1_fsm.md
+  docs/concurrency_design.md -> sprint_2_concurrency.md
+Put them in the repo root. Keep docs/ai_prompts.md and the docs/*.png files where
+they are. Update every relative link in all .md files and README.md.
+Rewrite README.md as the final entrypoint: description, requirements (Python 3,
+stdlib only), how to run server/clients/tests, CLI flags, reconnect behavior,
+and a repository layout tree.
+
+=== Verification before you finish ===
+- Add tests in tests/test_server.py (fake sockets): reconnect within the grace period
+  sends STATE_RESUME to both with HP/round/locked-in move preserved; timer expiry
+  forfeits; DISCONNECT still forfeits immediately; both-drop abandons. Use a short
+  grace value in tests.
+- Run all tests; run a scripted two-client game on localhost where client 1 is killed
+  mid-game, relaunched with the same name, and the game finishes. Show me the server
+  log lines from that run.
+- pycodestyle clean. Don't commit. Summarize what changed and any deviations.
+```
+
+**Notes / deviations from the generated code:**
+
+*Server*
+
+- **Closing the dead socket.** The server shuts the socket down (`SHUT_RDWR`)
+  under `game_lock`, and the player's own worker thread then closes it. That way no
+  thread closes a file descriptor that another thread is still blocked in `recv()`
+  on.
+- **Rounds can resolve during the grace period.** If the dropped player had locked
+  in before dropping, the opponent's `MOVE` completes the round. The
+  `STATE_UPDATE` (or `GAME_OVER`) goes to the connected player only, and the
+  rejoining player catches up through `STATE_RESUME`, which does not replay that
+  round's events. If such a round ends the game, the timer is cancelled and the
+  disconnected player is not put back in the lobby queue.
+- **`DISCONNECT` from the remaining player while the opponent is disconnected**
+  is still an immediate forfeit. The dropped player is recorded as the winner, and
+  its `GAME_OVER` cannot be delivered.
+- **Name-based rejoin has no authentication.** Any new connection using the
+  dropped player's name within the grace period takes the seat. A client that has
+  already sent `CONNECT` cannot rejoin from that same connection (`OUT_OF_TURN`).
+- **Stale timers are ignored.** The timer callback checks, under the lock, that it
+  is still the current timer for that role. A callback that was already waiting for
+  the lock when a reconnect or `CLEANUP` cancelled it does nothing.
+- **An unexpected exception in a worker thread is treated as an abrupt drop.**
+- **The constant is shared.** `RECONNECT_GRACE_SECONDS` is defined in `protocol.py`
+  because the client's rejoin hint uses it too. `GameServer` accepts
+  `grace_seconds` so the tests can use 0.2 s.
+- **Log timestamps are bracketed.** Every server log line now starts with
+  `[timestamp]`, to match the requested log format.
+
+*Client*
+
+- **A lost connection prints two lines:** "Connection to server lost." (the
+  Sprint 3 message), then the rejoin hint. It exits with status 1. Ctrl-C prints
+  only the hint and exits with status 0.
+- **End of input on stdin is treated like Ctrl-C**, so it does not send
+  `DISCONNECT`. Only typing `q` does.
+
+*Docs*
+
+- **The `STATE_UPDATE` that carries the `notice`** goes to the remaining player
+  only, with `events: []`.
+- **The FSM diagram shows `TEMPORARILY_DISCONNECTED` entered from `READINESS`
+  only.** Drops are applied between `game_lock` critical sections, and those always
+  leave the machine in `READINESS`.
+- **Older prompt text is unchanged.** Earlier prompt sections keep their original
+  file names. The table at the top of this file maps them to the renamed files.

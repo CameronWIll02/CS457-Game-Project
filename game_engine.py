@@ -60,7 +60,7 @@ class Pokemon:
         return speed // 4 if self.status == "PAR" else speed
 
     def to_dict(self):
-        """Full team entry (protocol_blueprint.md 3.2 Pokemon)."""
+        """Full team entry (sprint_1_protocol.md 3.2 Pokemon)."""
         moves = []
         for name in self.moves:
             move_type, power, accuracy = pokedex.MOVES[name]
@@ -72,7 +72,7 @@ class Pokemon:
                 "moves": moves}
 
     def summary(self):
-        """Compact view (protocol_blueprint.md 3.3 ActiveSummary)."""
+        """Compact view (sprint_1_protocol.md 3.3 ActiveSummary)."""
         return {"species": self.species, "hp": self.hp,
                 "max_hp": self.max_hp, "status": self.status}
 

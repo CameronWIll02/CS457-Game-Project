@@ -152,6 +152,7 @@ whose `type` is missing or unknown with `ERROR` / `MALFORMED_MESSAGE`.
 | 7 | `ERROR` | S → C | Reject an invalid or out-of-turn action. |
 | 8 | `DISCONNECT` | C → S | Leave gracefully. |
 | 9 | `GAME_OVER` | S → C (broadcast) | Report the final result. |
+| 10 | `STATE_RESUME` | S → C (both, personalized) | Full battle snapshot after a dropped player rejoins (Sprint 5). |
 
 ---
 
@@ -159,7 +160,9 @@ whose `type` is missing or unknown with `ERROR` / `MALFORMED_MESSAGE`.
 
 **Direction:** Client → Server
 **Purpose:** The first message a client sends after the TCP handshake. It registers
-the player in the lobby.
+the player in the lobby. If `player_name` matches a player in the running game who is
+`TEMPORARILY_DISCONNECTED` (Section 5), the new connection instead takes over that
+player's seat and both players receive `STATE_RESUME` (Section 4.10).
 
 | Key | Type | Description |
 |---|---|---|
@@ -310,6 +313,7 @@ in `AWAITING_SWITCH`. Voluntary mid-battle switching is out of scope.
 | `events` | array[string] | Short, ordered log of what just happened (can be empty). |
 | `awaiting` | object | `{ "player1": string \| null, "player2": string \| null }`. Each value is `"MOVE"`, `"SWITCH"`, or `null` (nothing required from that player right now). |
 | `remaining` | object | `{ "player1": int, "player2": int }`. Count of non-fainted Pokémon on each side. |
+| `notice` | string (optional) | Connection notice for the recipient. Present only on the `STATE_UPDATE` sent to the remaining player when the opponent becomes `TEMPORARILY_DISCONNECTED` (Section 5). That copy goes only to the remaining player and its `events` is empty. |
 
 ```json
 {
@@ -331,6 +335,12 @@ in `AWAITING_SWITCH`. Voluntary mid-battle switching is out of scope.
 
 In this example player1 may lock in its round-4 `MOVE` right away. Player2 must
 `SWITCH` and then send a `MOVE` before round 4 can resolve.
+
+Sample with a `notice`, sent to player2 when player1 drops:
+
+```json
+{"type": "STATE_UPDATE", "round": 4, "active": {"player1": {"species": "Charizard", "hp": 31, "max_hp": 78, "status": "OK"}, "player2": {"species": "Gengar", "hp": 60, "max_hp": 60, "status": "OK"}}, "events": [], "awaiting": {"player1": null, "player2": "MOVE"}, "remaining": {"player1": 3, "player2": 1}, "notice": "Red disconnected. Waiting up to 60s for them to reconnect..."}
+```
 
 ---
 
@@ -426,16 +436,105 @@ to `WAITING_FOR_PLAYERS`.
 
 ---
 
+### 4.10 `STATE_RESUME`
+
+**Direction:** Server → Client (sent to both players, each copy personalized like `GAME_START`)
+**Purpose:** Resynchronizes both clients after a `TEMPORARILY_DISCONNECTED` player
+rejoins by sending `CONNECT` with the same `player_name` within the grace period
+(Section 5). The rejoining client has no game state, so it receives the full picture:
+its role, both teams with current HP and status, and the round in progress. The other
+player gets the same snapshot from its own point of view. Nothing about the game is
+reset: HP, status, active Pokémon, readiness, and any locked-in move are exactly as
+they were when the player dropped.
+
+| Key | Type | Description |
+|---|---|---|
+| `type` | string | `"STATE_RESUME"` |
+| `role` | string | This recipient's role: `"player1"` or `"player2"`. |
+| `opponent_name` | string | Opponent's `player_name`. |
+| `your_team` | array[`Pokemon`] | Recipient's team, with current HP and status. |
+| `opponent_team` | array[`Pokemon`] | Opponent's team, with current HP and status. |
+| `round` | integer | The round being collected. |
+| `active` | object | `{ "player1": ActiveSummary, "player2": ActiveSummary }` |
+| `awaiting` | object | Same meaning as in `STATE_UPDATE`. A move locked in before the drop shows as `null`. |
+| `remaining` | object | `{ "player1": int, "player2": int }`. Count of non-fainted Pokémon on each side. |
+| `notice` | string | `"<name> reconnected. Resuming round N."` |
+
+```json
+{
+  "type": "STATE_RESUME",
+  "role": "player1",
+  "opponent_name": "Blue",
+  "your_team": [
+    {"species": "Charizard", "types": ["Fire", "Flying"], "hp": 31, "max_hp": 78,
+     "stats": {"attack": 84, "defense": 78, "special": 85, "speed": 100}, "status": "OK",
+     "moves": [{"name": "Flamethrower", "type": "Fire", "power": 95, "accuracy": 100},
+               {"name": "Slash", "type": "Normal", "power": 70, "accuracy": 100},
+               {"name": "Earthquake", "type": "Ground", "power": 100, "accuracy": 100}]},
+    {"species": "Jolteon", "types": ["Electric"], "hp": 65, "max_hp": 65,
+     "stats": {"attack": 65, "defense": 60, "special": 110, "speed": 130}, "status": "OK",
+     "moves": [{"name": "Thunderbolt", "type": "Electric", "power": 95, "accuracy": 100},
+               {"name": "Thunder Wave", "type": "Electric", "power": 0, "accuracy": 100}]},
+    {"species": "Snorlax", "types": ["Normal"], "hp": 160, "max_hp": 160,
+     "stats": {"attack": 110, "defense": 65, "special": 65, "speed": 30}, "status": "OK",
+     "moves": [{"name": "Body Slam", "type": "Normal", "power": 85, "accuracy": 100},
+               {"name": "Earthquake", "type": "Ground", "power": 100, "accuracy": 100}]}
+  ],
+  "opponent_team": [
+    {"species": "Blastoise", "types": ["Water"], "hp": 0, "max_hp": 79,
+     "stats": {"attack": 83, "defense": 100, "special": 85, "speed": 78}, "status": "FNT",
+     "moves": [{"name": "Surf", "type": "Water", "power": 95, "accuracy": 100},
+               {"name": "Ice Beam", "type": "Ice", "power": 95, "accuracy": 100}]},
+    {"species": "Alakazam", "types": ["Psychic"], "hp": 0, "max_hp": 55,
+     "stats": {"attack": 50, "defense": 45, "special": 135, "speed": 120}, "status": "FNT",
+     "moves": [{"name": "Psychic", "type": "Psychic", "power": 90, "accuracy": 100},
+               {"name": "Thunder Wave", "type": "Electric", "power": 0, "accuracy": 100}]},
+    {"species": "Gengar", "types": ["Ghost", "Poison"], "hp": 60, "max_hp": 60,
+     "stats": {"attack": 65, "defense": 60, "special": 130, "speed": 110}, "status": "OK",
+     "moves": [{"name": "Thunderbolt", "type": "Electric", "power": 95, "accuracy": 100},
+               {"name": "Hypnosis", "type": "Psychic", "power": 0, "accuracy": 60}]}
+  ],
+  "round": 4,
+  "active": {
+    "player1": {"species": "Charizard", "hp": 31, "max_hp": 78, "status": "OK"},
+    "player2": {"species": "Gengar", "hp": 60, "max_hp": 60, "status": "OK"}
+  },
+  "awaiting": {"player1": null, "player2": "MOVE"},
+  "remaining": {"player1": 3, "player2": 1},
+  "notice": "Red reconnected. Resuming round 4."
+}
+```
+
+> On the wire this is a single line. In this example Red had locked in a round-4
+> `MOVE` before dropping, so `awaiting.player1` is `null` and the round resolves as soon
+> as Blue sends its `MOVE`.
+
+---
+
 ## 5. Connection Termination
 
-A client can leave in three ways. The server must handle all three and turn each
-into the same game outcome. If a game is in progress, the remaining player gets
-`GAME_OVER` with `result: "FORFEIT"` and is the `winner`.
+A client can leave in three ways. Since Sprint 5, the outcome depends on whether the
+player left on purpose:
+
+- **Graceful `DISCONNECT`:** if a game is in progress, the player forfeits immediately.
+  The remaining player gets `GAME_OVER` with `result: "FORFEIT"` and is the `winner`.
+- **FIN, RST, or a failed `send()` during a game:** the server does **not** forfeit.
+  It marks the player `TEMPORARILY_DISCONNECTED` and keeps the whole game state
+  (role, team, HP, status, active Pokémon, readiness, any locked-in move). It closes
+  the dead socket and starts a `RECONNECT_GRACE_SECONDS = 60` grace timer. It also
+  sends the remaining player a `STATE_UPDATE` with a `notice`. If the player sends
+  `CONNECT` with the same `player_name` before the timer fires, both players get
+  `STATE_RESUME` and the game continues. If the timer fires first, the existing
+  forfeit applies (`GAME_OVER` `FORFEIT` to the remaining player, `CLEANUP`). If the
+  remaining player also drops during the grace period, the game is abandoned with no
+  match-record change.
+- Outside a game (in the lobby), every kind of leave just removes the player from the
+  lobby.
 
 | Scenario | What happens on the wire | What the server's `recv()` / `send()` sees |
 |---|---|---|
 | **Graceful `DISCONNECT`** | The client sends `{"type":"DISCONNECT"}\n`, then closes its socket (FIN). | A normal `DISCONNECT` line, followed by a 0-byte `recv()`. |
-| **TCP FIN teardown** (no `DISCONNECT`) | The client calls `close()` or exits normally (Ctrl-C, window closed). The OS sends FIN. | `recv()` returns `b""` (EOF). |
+| **TCP FIN teardown** (no `DISCONNECT`) | The client calls `close()` or exits without sending `DISCONNECT` (Ctrl-C, window closed, process killed). The OS sends FIN. | `recv()` returns `b""` (EOF). |
 | **Abrupt reset (RST)** | The client crashes or is killed with data still unread in its receive buffer, or sets `SO_LINGER` to 0, or the server writes to a socket the peer has already closed. | `recv()` raises `ConnectionResetError`. `send()` raises `BrokenPipeError` or `ConnectionResetError`. On Windows, `ConnectionAbortedError` is possible. |
 
 > A node that loses power or network entirely (for example a CML link shut down)
@@ -482,22 +581,30 @@ def client_loop(conn, player):
     except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError) as e:
         log(f"{player} connection lost: {e!r}")  # abrupt RST / dead socket
     finally:
-        game.on_player_left(player)              # forfeit, CLEANUP (see FSM spec)
+        game.on_player_left(player)              # see the Sprint 5 note below
         conn.close()
 ```
+
+> **Sprint 5:** the implemented loop records whether it exited through `DISCONNECT`.
+> Only that path calls `on_player_left()` (immediate forfeit). The FIN and RST paths
+> call `on_player_dropped()` instead, which holds an in-game player as
+> `TEMPORARILY_DISCONNECTED` for the grace period.
 
 Rules for every send and receive path:
 
 - **Every** `recv()` call site checks `if not data: break`.
 - **Every** `send()` / `sendall()` call site (including broadcasts) catches
   `BrokenPipeError`, `ConnectionResetError`, and `ConnectionAbortedError`, and treats
-  the failure as that player leaving. Python ignores `SIGPIPE` by default, so a
-  write to a dead socket raises an exception instead of killing the process.
-- The `finally` block runs for all three termination scenarios. As a result
-  `on_player_left()` is the single place that applies the forfeit, sends `GAME_OVER` to
-  the survivor, and moves the server to `CLEANUP`.
+  the failure as that player dropping (held for the grace period if in a game).
+  Python ignores `SIGPIPE` by default, so a write to a dead socket raises an
+  exception instead of killing the process.
+- The `finally` block runs for all three termination scenarios. `on_player_left()`
+  (`DISCONNECT`) and `on_player_dropped()` (FIN / RST / failed send) are the only
+  places that end or hold a game, and both are idempotent.
 - The client side follows the same rules. If the server connection drops, the
-  client reports "connection lost" and exits cleanly instead of hanging.
+  client reports "connection lost" and exits cleanly instead of hanging. Only typing
+  `q` sends `DISCONNECT`. Ctrl-C just closes the socket, so the player can rejoin
+  within the grace period.
 
 ---
 
@@ -506,3 +613,4 @@ Rules for every send and receive path:
 - **Sprint 2:** added `STATE_UPDATE.remaining` and `GAME_OVER.record` for score synchronization.
 - **Sprint 3:** added 50-round cap DRAW condition (from SOW §1.2).
 - **Sprint 3:** added `GAME_OVER.events` so the final round's events reach both clients.
+- **Sprint 5:** an abrupt drop mid-game now holds the game for a 60-second grace period (`TEMPORARILY_DISCONNECTED`) instead of forfeiting; added the `STATE_RESUME` message (rejoin by sending `CONNECT` with the same `player_name`) and the optional `STATE_UPDATE.notice` field. A `DISCONNECT` message still forfeits immediately.

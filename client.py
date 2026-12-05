@@ -2,7 +2,11 @@
 
 Single-threaded and message-driven: the client blocks on recv(), runs every
 chunk through LineBuffer, and only asks the user for input when the latest
-STATE_UPDATE says it is this player's turn (awaiting[my_role]).
+STATE_UPDATE (or STATE_RESUME) says it is this player's turn.
+
+Only typing "q" sends DISCONNECT (an immediate forfeit). Ctrl-C or a lost
+connection just closes the socket, so the player can re-run the client with
+the same name within RECONNECT_GRACE_SECONDS and rejoin the game.
 """
 
 import argparse
@@ -10,14 +14,17 @@ import math
 import socket
 import sys
 
-from protocol import (PORT_MAX, PORT_MIN, LineBuffer, MalformedLine,
-                      parse_port, send_line)
+from protocol import (PORT_MAX, PORT_MIN, RECONNECT_GRACE_SECONDS,
+                      LineBuffer, MalformedLine, parse_port, send_line)
 
 RECV_SIZE = 4096
 CONNECT_TIMEOUT = 10
 NAME_MAX_LEN = 20
 HP_BAR_WIDTH = 10
 RULE = "=" * 56
+REJOIN_HINT = ("Connection closed. Re-run client.py with the same name "
+               "within {} seconds to rejoin your game."
+               .format(RECONNECT_GRACE_SECONDS))
 
 
 class ConnectionLost(Exception):
@@ -25,7 +32,11 @@ class ConnectionLost(Exception):
 
 
 class Quit(Exception):
-    """The user typed q (or stdin closed)."""
+    """The user typed q: leave for good (sends DISCONNECT)."""
+
+
+class InputClosed(Exception):
+    """stdin reached end-of-input: treated like Ctrl-C (no DISCONNECT)."""
 
 
 def hp_bar(hp, max_hp):
@@ -35,11 +46,11 @@ def hp_bar(hp, max_hp):
 
 
 def ask(prompt):
-    """input() that turns 'q' and end-of-input into Quit."""
+    """input() that turns 'q' into Quit and end-of-input into InputClosed."""
     try:
         text = input(prompt).strip()
     except EOFError:
-        raise Quit()
+        raise InputClosed()
     if text.lower() == "q":
         raise Quit()
     return text
@@ -101,6 +112,7 @@ class GameClient:
             "LOBBY_WAIT": self.on_lobby_wait,
             "GAME_START": self.on_game_start,
             "STATE_UPDATE": self.on_state_update,
+            "STATE_RESUME": self.on_state_resume,
             "ERROR": self.on_error,
             "GAME_OVER": self.on_game_over,
         }.get(msg["type"])
@@ -134,11 +146,33 @@ class GameClient:
         opp_role = "player2" if self.role == "player1" else "player1"
         update_team(self.team, msg["active"][self.role])
         update_team(self.opp_team, msg["active"][opp_role])
+        if msg.get("notice"):
+            print_notice(msg["notice"])
+        self.render_battle(msg["round"], msg["events"])
+
+    def on_state_resume(self, msg):
+        """Full snapshot after a rejoin: rebuild everything and re-render."""
+        self.role = msg["role"]
+        self.opponent = msg["opponent_name"]
+        self.team = msg["your_team"]
+        self.opp_team = msg["opponent_team"]
+        self.state = msg
+        self.waiting_shown = False
+        print_notice(msg["notice"])
+        print("You are {}.".format(self.role))
+        print_team("Your team", self.team)
+        print_team("{}'s team".format(self.opponent), self.opp_team)
+        self.render_battle(msg["round"], [])
+
+    def render_battle(self, round_number, events):
+        """Round header, events, both actives with HP bars, and the score."""
+        msg = self.state
+        opp_role = "player2" if self.role == "player1" else "player1"
         print()
-        print("{:-^56}".format(" Round {} ".format(msg["round"])))
-        for line in msg["events"]:
+        print("{:-^56}".format(" Round {} ".format(round_number)))
+        for line in events:
             print("  " + line)
-        if msg["events"]:
+        if events:
             print()
         for label, role in (("You ({})".format(self.name), self.role),
                             (self.opponent, opp_role)):
@@ -238,6 +272,13 @@ class GameClient:
         self.send({"type": "SWITCH", "switch_to": options[index]["species"]})
 
 
+def print_notice(text):
+    print()
+    print("*" * 56)
+    print("*** " + text)
+    print("*" * 56)
+
+
 def update_team(team, summary):
     for mon in team:
         if mon["species"] == summary["species"]:
@@ -335,11 +376,14 @@ def main(argv=None):
     print("Connected to {}:{}.".format(args.hostname, args.port))
     try:
         GameClient(sock, ask_name()).run()
-    except (Quit, KeyboardInterrupt):
+    except Quit:
         send_line(sock, {"type": "DISCONNECT", "reason": "user quit"})
         print("\nDisconnected. Goodbye!")
+    except (KeyboardInterrupt, InputClosed):
+        print("\n" + REJOIN_HINT)  # no DISCONNECT: the server holds the game
     except ConnectionLost:
         print("\nConnection to server lost.")
+        print(REJOIN_HINT)
         sys.exit(1)
     finally:
         sock.close()

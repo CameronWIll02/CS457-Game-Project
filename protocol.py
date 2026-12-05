@@ -1,16 +1,18 @@
 """NDJSON framing shared by the server and the client.
 
-Implements protocol_blueprint.md section 2: every message is one JSON object
+Implements sprint_1_protocol.md section 2: every message is one JSON object
 on a single line followed by exactly one newline, UTF-8 encoded.
 """
 
 import json
 
-MAX_LINE_BYTES = 64 * 1024  # 64 KiB guard from protocol_blueprint.md 2.2
+MAX_LINE_BYTES = 64 * 1024  # 64 KiB guard from sprint_1_protocol.md 2.2
+# Seconds an abruptly disconnected player has to rejoin a running game.
+RECONNECT_GRACE_SECONDS = 60
 PORT_MIN = 1024
 PORT_MAX = 65535
 
-# Exceptions that mean "the peer is gone" (protocol_blueprint.md section 5).
+# Exceptions that mean "the peer is gone" (sprint_1_protocol.md section 5).
 CONNECTION_ERRORS = (BrokenPipeError, ConnectionResetError,
                      ConnectionAbortedError)
 

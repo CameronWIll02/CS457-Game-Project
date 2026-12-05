@@ -1,4 +1,4 @@
-"""LineBuffer framing tests (protocol_blueprint.md section 2)."""
+"""LineBuffer framing tests (sprint_1_protocol.md section 2)."""
 
 import json
 import unittest

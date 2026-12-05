@@ -10,9 +10,9 @@
 ## 1. Overview
 
 This document specifies the **server's** finite state machine. The server is the
-single source of truth. Clients only render what `STATE_UPDATE` tells them and send
-the action named in its `awaiting` field. Message names and schemas are defined in
-[protocol_blueprint.md](protocol_blueprint.md).
+single source of truth. Clients only render what `STATE_UPDATE` (or, after a rejoin,
+`STATE_RESUME`) tells them and send the action named in its `awaiting` field. Message names and schemas are defined in
+[sprint_1_protocol.md](sprint_1_protocol.md).
 
 **Key design rule: per-player readiness is tracked independently.**
 `AWAITING_MOVES` and `AWAITING_SWITCH` are **not** a single shared "waiting" state.
@@ -65,11 +65,20 @@ stateDiagram-v2
     CHECK_WIN_DRAW --> READINESS : both sides have a usable Pokemon, round++, broadcast STATE_UPDATE
     CHECK_WIN_DRAW --> GAME_OVER : one side out of usable Pokemon (WIN), or both out / round cap reached (DRAW)
 
-    GAME_START --> CLEANUP : player disconnects, opponent wins by FORFEIT
-    READINESS --> CLEANUP : player disconnects, opponent wins by FORFEIT
-    EVALUATE_ROUND --> CLEANUP : player disconnects, opponent wins by FORFEIT
-    CHECK_FAINT --> CLEANUP : player disconnects, opponent wins by FORFEIT
-    CHECK_WIN_DRAW --> CLEANUP : player disconnects, opponent wins by FORFEIT
+    GAME_START --> CLEANUP : DISCONNECT message, opponent wins by FORFEIT
+    READINESS --> CLEANUP : DISCONNECT message, opponent wins by FORFEIT
+    EVALUATE_ROUND --> CLEANUP : DISCONNECT message, opponent wins by FORFEIT
+    CHECK_FAINT --> CLEANUP : DISCONNECT message, opponent wins by FORFEIT
+    CHECK_WIN_DRAW --> CLEANUP : DISCONNECT message, opponent wins by FORFEIT
+
+    state "TEMPORARILY_DISCONNECTED (one player, 60s grace)" as TEMPORARILY_DISCONNECTED
+    READINESS --> TEMPORARILY_DISCONNECTED : abrupt drop (FIN, RST, failed send), state held, grace timer started, notice to opponent
+    TEMPORARILY_DISCONNECTED --> TEMPORARILY_DISCONNECTED : opponent MOVE or SWITCH accepted, round resolves if both locked in
+    TEMPORARILY_DISCONNECTED --> READINESS : CONNECT with same player_name, STATE_RESUME to both
+    TEMPORARILY_DISCONNECTED --> GAME_OVER : round resolved during grace decides the game
+    TEMPORARILY_DISCONNECTED --> CLEANUP : grace timer expired, opponent wins by FORFEIT
+    TEMPORARILY_DISCONNECTED --> CLEANUP : opponent sends DISCONNECT, dropped player wins by FORFEIT
+    TEMPORARILY_DISCONNECTED --> CLEANUP : opponent also drops, game abandoned, no record change
 
     GAME_OVER --> CLEANUP : GAME_OVER broadcast
     CLEANUP --> WAITING_FOR_PLAYERS : game state reset, rematch
@@ -86,10 +95,20 @@ stateDiagram-v2
 - A region's final marker means "this player has locked in a valid `MOVE` for the
   round". The container is exited to `EVALUATE_ROUND` only when **both** regions
   have reached it.
-- "Player disconnects" covers all three termination paths in
-  [protocol_blueprint.md §5](protocol_blueprint.md#5-connection-termination):
-  a `DISCONNECT` message, a 0-byte `recv()` (FIN), or `ConnectionResetError` /
-  `BrokenPipeError` / `ConnectionAbortedError` (RST or dead socket).
+- The three termination paths in
+  [sprint_1_protocol.md §5](sprint_1_protocol.md#5-connection-termination) are
+  split (Sprint 5). A **`DISCONNECT` message** forfeits immediately (the `→ CLEANUP`
+  edges). An **abrupt drop** is a 0-byte `recv()` (FIN), `ConnectionResetError` /
+  `BrokenPipeError` / `ConnectionAbortedError` (RST or dead socket), or a failed
+  send. It moves to `TEMPORARILY_DISCONNECTED` instead and keeps the game state.
+- Drops are processed inside `game_lock` critical sections, and every critical
+  section leaves the machine in `READINESS` (or `WAITING_FOR_PLAYERS`). So a drop
+  noticed during `GAME_START`, `EVALUATE_ROUND`, `CHECK_FAINT`, or `CHECK_WIN_DRAW`
+  (a failed broadcast) is applied right after, from `READINESS`.
+- `TEMPORARILY_DISCONNECTED` is a **per-player flag** layered on the running game,
+  not a reset. While it is set, the readiness regions, the round counter, and
+  any locked-in move stay exactly as they were. The connected opponent can keep
+  acting, and a round still resolves only when both players are locked in.
 
 ---
 
@@ -105,8 +124,13 @@ stateDiagram-v2
 | `SWITCH` to a species not on the team | player's `AWAITING_SWITCH` | `ERROR INVALID_MOVE` to that client only | unchanged |
 | Unparseable line or bad keys | any state | `ERROR MALFORMED_MESSAGE` to that client only | unchanged |
 | `MOVE` / `SWITCH` before a game exists | `WAITING_FOR_PLAYERS` | `ERROR OUT_OF_TURN` | unchanged |
-| Disconnect (any of the three kinds) | any state from `GAME_START` through `CHECK_WIN_DRAW` | `GAME_OVER` (`result: "FORFEIT"`, `winner:` the opponent) to the survivor | `CLEANUP` |
-| Disconnect | `WAITING_FOR_PLAYERS` | remove the player from the lobby | unchanged |
+| `DISCONNECT` message | any state from `GAME_START` through `CHECK_WIN_DRAW` | `GAME_OVER` (`result: "FORFEIT"`, `winner:` the opponent) to the survivor | `CLEANUP` |
+| Abrupt drop (FIN, RST, or failed send) | in-game, opponent connected | mark the player `TEMPORARILY_DISCONNECTED`, keep all game state, close the socket, start the 60 s grace timer, `STATE_UPDATE` with `notice` to the opponent only | `TEMPORARILY_DISCONNECTED` |
+| `CONNECT` with the dropped player's `player_name` | `TEMPORARILY_DISCONNECTED` | cancel the timer, attach the new socket, clear the flag, `STATE_RESUME` to both | `READINESS` (round, HP, readiness, locked-in move unchanged) |
+| Grace timer expires | `TEMPORARILY_DISCONNECTED` | `GAME_OVER` (`FORFEIT`, `winner:` the opponent) to the opponent, match record updated once | `CLEANUP` |
+| Opponent also drops abruptly | `TEMPORARILY_DISCONNECTED` | cancel timers, abandon the game, no `GAME_OVER`, no match-record change | `CLEANUP` |
+| Opponent sends `DISCONNECT` | `TEMPORARILY_DISCONNECTED` | opponent forfeits, so the dropped player wins (its `GAME_OVER` cannot be delivered) | `CLEANUP` |
+| Disconnect (any kind) | `WAITING_FOR_PLAYERS`, or waiting in the lobby during a game | remove the player from the lobby | unchanged |
 | `GAME_OVER` sent | `GAME_OVER` | none | `CLEANUP` → `WAITING_FOR_PLAYERS` |
 
 An error never moves the machine or touches the other player's region. For example,
@@ -140,7 +164,7 @@ if player 1 sends a bad `SWITCH`, player 2's already-locked-in move is kept.
   opponent's full team. Set `round = 1`, then broadcast `STATE_UPDATE` with
   `awaiting: {"player1": "MOVE", "player2": "MOVE"}`.
 - **Exit:** → the per-player readiness container, with both regions starting in `AWAITING_MOVES`.
-  A disconnect → `CLEANUP` (forfeit).
+  A `DISCONNECT` message → `CLEANUP` (forfeit). An abrupt drop → `TEMPORARILY_DISCONNECTED`.
 
 ### `AWAITING_MOVES` (per player)
 - **Entry:** at the start of each round for a player whose active Pokémon is healthy,
@@ -162,6 +186,30 @@ if player 1 sends a bad `SWITCH`, player 2's already-locked-in move is kept.
   stay. Meanwhile the **other** player's region keeps going. They may already be in
   `AWAITING_MOVES`, or locked in.
 
+### `TEMPORARILY_DISCONNECTED` (per player, Sprint 5)
+- **Entry:** an in-game player drops without sending `DISCONNECT`: a 0-byte `recv()`
+  (FIN), `ConnectionResetError` / `BrokenPipeError` / `ConnectionAbortedError`, or a
+  failed send. The opponent must still be connected.
+- **Work:** under `game_lock`, set the player's flag and keep their role, team, HP,
+  status, active Pokémon, readiness region, and any locked-in move. Close the dead
+  socket and start a `RECONNECT_GRACE_SECONDS = 60` `threading.Timer`. Send the
+  opponent a `STATE_UPDATE` with `notice: "<name> disconnected. Waiting up to 60s for
+  them to reconnect..."`. Broadcasts skip the dropped player while the flag is set.
+  The opponent may still `SWITCH` and lock in a `MOVE`. If the dropped player had
+  already locked in, the round resolves normally.
+- **Exit:**
+  - `CONNECT` with the same `player_name` → cancel the timer, attach the new socket,
+    clear the flag, send `STATE_RESUME` to both players, back to `READINESS` with
+    nothing reset.
+  - Grace timer fires while still disconnected → forfeit: `GAME_OVER` `FORFEIT` to the
+    opponent, match record updated once, then `CLEANUP`.
+  - The opponent also drops → abandon: cancel timers, no `GAME_OVER`, no record
+    change, then `CLEANUP`.
+  - The opponent sends `DISCONNECT` → the opponent forfeits, so the dropped player
+    is recorded as the winner, then `CLEANUP`.
+  - A round resolved during the grace period ends the game → `GAME_OVER` (sent to the
+    connected player only).
+
 ### `EVALUATE_ROUND`
 - **Entry:** both regions are final, so both moves are locked in.
 - **Work:** resolve the round with Gen 1 rules. Order actions by speed, check accuracy,
@@ -170,7 +218,8 @@ if player 1 sends a bad `SWITCH`, player 2's already-locked-in move is kept.
   move is skipped.
 - **Exit:** → `CHECK_FAINT`. This state and the two after it run synchronously without
   reading from sockets, so a disconnect that happens here is detected at the next
-  read or broadcast. It is still routed to `CLEANUP` (forfeit).
+  read or broadcast. An abrupt drop found this way (a failed broadcast) is handled
+  after the critical section, as a move to `TEMPORARILY_DISCONNECTED`.
 
 ### `CHECK_FAINT`
 - **Entry:** round resolution is finished.
@@ -199,14 +248,18 @@ if player 1 sends a bad `SWITCH`, player 2's already-locked-in move is kept.
 - **Exit:** → `CLEANUP`.
 
 ### `CLEANUP`
-- **Entry:** from `GAME_OVER`, or from any in-game state on a disconnect.
+- **Entry:** from `GAME_OVER`, from any in-game state on a `DISCONNECT` message, or
+  from `TEMPORARILY_DISCONNECTED` on grace expiry or abandonment.
 - **Work:**
-  - **On a disconnect:** send the surviving player `GAME_OVER` with `result: "FORFEIT"` and `winner:` the survivor, then close the departed player's socket.
-  - **Always:** clear the teams, pending actions, round counter, and per-player region state.
+  - **On a forfeit** (`DISCONNECT` message, or grace expiry): send the surviving player `GAME_OVER` with `result: "FORFEIT"` and `winner:` the survivor, then close the departed player's socket.
+  - **On an abandon** (both players dropped): send nothing and leave the match record unchanged.
+  - **Always:** cancel any grace timers, clear the `TEMPORARILY_DISCONNECTED` flags, and clear the teams, pending actions, round counter, and per-player region state.
   - **Lobby rotation:** the players who just finished and are still connected
     re-enter the **back** of the lobby queue, **winner first, then loser**. On a
     `DRAW` the order is `player1`, then `player2`. After a forfeit only the
-    survivor is still connected, so only the survivor re-enters.
+    survivor is still connected, so only the survivor re-enters. After an abandon,
+    or for a player still `TEMPORARILY_DISCONNECTED` when the game ends, nobody
+    re-enters.
 - **Exit:** → `WAITING_FOR_PLAYERS`, keeping any still-connected clients in the lobby for a rematch.
 
 ---

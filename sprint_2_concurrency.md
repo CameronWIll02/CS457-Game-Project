@@ -13,9 +13,9 @@ This document specifies how the server handles two clients at once without
 corrupting game state. It builds directly on the Sprint 1 design:
 
 - Message names, fields, and error codes come from
-  [protocol_blueprint.md](protocol_blueprint.md).
+  [sprint_1_protocol.md](sprint_1_protocol.md).
 - State names and transitions come from
-  [fsm_specification.md](fsm_specification.md).
+  [sprint_1_fsm.md](sprint_1_fsm.md).
 - Every message is still one line of newline-delimited JSON (NDJSON).
 
 Summary of the design:
@@ -26,7 +26,9 @@ Summary of the design:
 | Synchronization | A single `threading.Lock` named `game_lock` protects all shared state |
 | Network reads | `recv()` always happens **outside** `game_lock` |
 | Broadcasts | Sent with `sendall()` **while holding** `game_lock` |
-| Send failures | Recorded inside the lock, handled as a forfeit **after** the lock is released |
+| Send failures | Recorded inside the lock, handled as a drop **after** the lock is released |
+| Abrupt drop mid-game (Sprint 5) | Player marked `TEMPORARILY_DISCONNECTED`, state held, `threading.Timer` grace period of 60 s; rejoin with the same name gets `STATE_RESUME` |
+| `DISCONNECT` message | Immediate forfeit, unchanged |
 | Score | Remaining-Pokémon counts in every `STATE_UPDATE`, match record in every `GAME_OVER` |
 
 ---
@@ -38,7 +40,8 @@ Summary of the design:
 | Thread | Count | Responsibility |
 |---|---|---|
 | **Main thread** | 1 | Creates the listening socket (`bind()` / `listen()`), then loops on `accept()`. For each new connection it spawns a worker thread and goes straight back to `accept()`. |
-| **Worker thread** | 1 per connection | Runs `client_loop(conn, addr)`: the blocking receive loop from [protocol_blueprint.md §5.2](protocol_blueprint.md#52-correct-receive-loop). Parses NDJSON lines and hands each message to the game logic. |
+| **Worker thread** | 1 per connection | Runs `client_loop(conn, addr)`: the blocking receive loop from [sprint_1_protocol.md §5.2](sprint_1_protocol.md#52-correct-receive-loop). Parses NDJSON lines and hands each message to the game logic. |
+| **Grace timer thread** (Sprint 5) | 0–2 (one per `TEMPORARILY_DISCONNECTED` player) | A daemon `threading.Timer` started when an in-game player drops abruptly. After `RECONNECT_GRACE_SECONDS` (60 s) its callback acquires `game_lock` and, if the player is still disconnected, applies the forfeit. A reconnect or `CLEANUP` cancels it. It never touches a socket except to send `GAME_OVER` to the remaining player under the lock. |
 
 ```python
 def main():
@@ -83,7 +86,7 @@ only two players, one coarse lock (Section 5) is simple to reason about.
 - It stays in the lobby until `CLEANUP` returns the server to
   `WAITING_FOR_PLAYERS`.
 - **Lobby rotation**
-  (see [fsm_specification.md §4](fsm_specification.md#4-state-walkthrough)):
+  (see [sprint_1_fsm.md §4](sprint_1_fsm.md#4-state-walkthrough)):
   - The lobby is a **FIFO queue ordered by arrival**.
   - On `CLEANUP`, the two players who just finished re-enter at the **back** of
     the queue, **winner first, then loser** (`player1` then `player2` on a
@@ -107,10 +110,10 @@ Every connection follows the same path. The "Lock" column shows whether
 | 4. Register in lobby | Worker | **Yes** | Acquire `game_lock`. Add the player (name → socket) to the back of the lobby queue. Roles are assigned in lobby queue order when a game starts: the first player in the queue becomes `player1`, the second becomes `player2`. |
 | 5. `LOBBY_WAIT` or `GAME_START` | Worker | **Yes** | If this is the only player in the lobby, or a game is already running, send `LOBBY_WAIT` to this client. If this player makes two, the server moves to `GAME_START`: it assigns teams, sends each client its personalized `GAME_START`, broadcasts the round-1 `STATE_UPDATE`, and releases the lock. |
 | 6. In-game servicing | Worker | Per message | Loop: `recv()` outside the lock → extract complete lines → for each message, acquire `game_lock`, validate, mutate, (possibly) resolve the round, send, release (Section 5.3). |
-| 7. Teardown | Worker | No → **Yes** | The loop exits by one of the three paths below. All three reach the `finally` block, which calls `game.on_player_left(player)` (acquires the lock) and then `conn.close()`. |
+| 7. Teardown | Worker | No → **Yes** | The loop exits by one of the three paths below. All three reach the `finally` block. It calls `on_player_left()` for a `DISCONNECT` and `on_player_dropped()` for FIN / RST (each acquires the lock), then `conn.close()`. |
 
 **The three teardown paths** (identical to
-[protocol_blueprint.md §5](protocol_blueprint.md#5-connection-termination)):
+[sprint_1_protocol.md §5](sprint_1_protocol.md#5-connection-termination)):
 
 | Path | How the worker notices | Exit from `client_loop` |
 |---|---|---|
@@ -118,9 +121,11 @@ Every connection follows the same path. The "Lock" column shows whether
 | TCP FIN | `recv()` returns `b""` | `break` |
 | Abrupt RST / dead socket | `recv()` raises `ConnectionResetError` / `BrokenPipeError` / `ConnectionAbortedError` | `except` |
 
-All three converge on the `finally` block, so **`on_player_left()` is the only place
-that applies a forfeit, sends `GAME_OVER` to the survivor, and moves the server to
-`CLEANUP`.** Under `game_lock`, `on_player_left()` does the following:
+All three converge on the `finally` block. Since Sprint 5 the block picks one of two
+handlers, and these (plus the grace timer, Section 5.7) are the only places that end
+or hold a game.
+
+**`on_player_left()`** (graceful `DISCONNECT`) does the following under `game_lock`:
 
 1. If the player is no longer registered, it does nothing. A second call for the same
    player is harmless (see Section 5.5).
@@ -130,12 +135,25 @@ that applies a forfeit, sends `GAME_OVER` to the survivor, and moves the server 
    updates the match record (Section 8), sends `GAME_OVER` with `result: "FORFEIT"`
    and `winner:` the survivor, and goes to `CLEANUP` → `WAITING_FOR_PLAYERS`.
 
+**`on_player_dropped()`** (FIN, RST, or a failed send; Sprint 5) does the following
+under `game_lock`:
+
+1. If the player is not in the running game, it behaves exactly like
+   `on_player_left()` (lobby removal, or nothing).
+2. If the player is already `TEMPORARILY_DISCONNECTED`, it does nothing (idempotent).
+3. If the **opponent** is already `TEMPORARILY_DISCONNECTED`, it abandons the game. It
+   cancels the timers and goes to `CLEANUP` with no `GAME_OVER` and no record change.
+4. Otherwise it marks the player `TEMPORARILY_DISCONNECTED` and keeps all game state.
+   It shuts the dead socket down (its worker thread closes it), starts the grace
+   timer, and sends the opponent a `STATE_UPDATE` with a `notice`.
+
 ---
 
 ## 4. Shared Resources
 
-All of the following are read and written by **worker threads only**. The main thread
-touches none of them. Every access, read or write, happens while holding `game_lock`.
+All of the following are read and written by **worker threads and grace timer
+threads only**. The main thread touches none of them. Every access, read or write,
+happens while holding `game_lock`.
 
 | Resource | Contents | Read by | Written by | What goes wrong if unprotected |
 |---|---|---|---|---|
@@ -143,6 +161,7 @@ touches none of them. Every access, read or write, happens while holding `game_l
 | **FSM state** | Current server state (`WAITING_FOR_PLAYERS`, `GAME_START`, …, `CLEANUP`) | Every worker, to validate each message | Workers on `CONNECT`, round resolution, `GAME_OVER`, and `on_player_left()` | A message is validated against a stale state (for example a `MOVE` accepted after `CLEANUP`). Two threads both move the machine to `GAME_OVER` / `CLEANUP`. |
 | **Teams** | Both players' Pokémon, HP, status, active index | Workers validating `MOVE` / `SWITCH`, building `STATE_UPDATE` / `GAME_OVER` | Round resolution (damage, status, `FNT`), valid `SWITCH`, `CLEANUP` (reset) | A `SWITCH` changes the active Pokémon halfway through damage calculation. A `STATE_UPDATE` reports HP from half-applied damage. `CLEANUP` clears teams while a round is resolving. |
 | **Per-player readiness and pending moves** | Each player's region (`AWAITING_MOVES` / `AWAITING_SWITCH` / locked in) and their locked-in `move_name` | Workers validating actions and checking "both locked in" | Worker accepting `MOVE` / `SWITCH`, round resolution (reset each round), `CLEANUP` | Both threads see "both locked in" and resolve the round twice. A check-then-write race lets a double-sent `MOVE` overwrite the first one. One player's error path accidentally clears the opponent's locked-in move. |
+| **Connection flags and grace timers** (Sprint 5) | The set of roles that are `TEMPORARILY_DISCONNECTED` and each one's `threading.Timer` | Every broadcast (to skip a dropped player), `CONNECT` (to find a seat to rejoin), the timer callback (to check that it is still current) | `on_player_dropped()` (set the flag, start the timer), rejoining `CONNECT` (clear the flag, cancel and remove the timer), timer callback (remove its timer), `CLEANUP` (cancel all) | A reconnect and the timer both act on the same player, so the player is resumed **and** forfeited. A broadcast writes to the dead socket. Both players drop at once and neither sees the other's flag, so two timers run and the game is forfeited instead of abandoned. |
 | **Round counter** | Current `round` | Workers building `STATE_UPDATE` / `GAME_OVER` | Round resolution (`round++` in `CHECK_WIN_DRAW`), `GAME_START` (set to 1), `CLEANUP` | Incremented twice for one round, or the two clients receive `STATE_UPDATE`s with different round numbers. |
 | **Remaining-Pokémon counts** | Non-fainted Pokémon per side (per-battle score) | `CHECK_WIN_DRAW`, workers building `STATE_UPDATE` | `GAME_START` (team size), `CHECK_FAINT` (recompute), `CLEANUP` | The win/draw decision uses a count that does not match the teams. The two clients are shown different scores. |
 | **Match record** | `player_name` → `{wins, losses, draws}`, kept across rematches | Workers building `GAME_OVER` | The critical section that builds `GAME_OVER` (normal end or forfeit) | A lost update (two read-modify-writes overlap and one result disappears). The same game is counted twice when both players disconnect at nearly the same time. |
@@ -261,13 +280,17 @@ The handler must **not** call `on_player_left()` from inside the locked section:
 
 Instead, `send_line()` catches the exception and returns `False`. The handler
 **records the failed player** and keeps going. Right **after** the `with game_lock:`
-block exits, it calls `on_player_left()` for each recorded player. That call
-re-acquires the lock, checks the **current** state, and applies the forfeit.
+block exits, it calls `on_player_dropped()` for each recorded player. That call
+re-acquires the lock and checks the **current** state. If the player is still in the
+game, it marks them `TEMPORARILY_DISCONNECTED` (or abandons the game if the opponent
+already is). Since Sprint 5, a failed send no longer forfeits immediately.
 
 The failed player's own worker thread will also reach its `finally` block later,
-when its `recv()` returns `b""` or raises. Its `on_player_left()` call then finds the
-player already removed and does nothing. So a player is forfeited **exactly once**,
-however many threads notice the failure.
+when its `recv()` returns `b""` or raises. Its `on_player_dropped()` call then finds
+the player already held (or already removed) and does nothing. So each drop is
+handled **exactly once**, however many threads notice it. The same pattern covers
+everything that can end a game: forfeit, abandon, and grace-expiry calls are always
+made with the lock released, and they take the lock themselves.
 
 ### 5.6 `with game_lock:` everywhere
 
@@ -275,6 +298,24 @@ The lock is only ever taken with `with game_lock:`, never with bare
 `acquire()` / `release()`. If an exception is raised inside the critical section
 (for example a bug in damage calculation), the `with` block still releases the lock.
 Otherwise the other player's thread would hang forever.
+
+### 5.7 Grace timer rules (Sprint 5)
+
+- **Start and cancel only under the lock.** `on_player_dropped()` creates and
+  starts the `threading.Timer` inside its critical section. A rejoining `CONNECT` and
+  `CLEANUP` call `timer.cancel()` inside theirs. Every change to the flags and the
+  timer table therefore happens atomically with the game-state change it belongs to.
+- **The callback takes the lock like any other thread.** It runs on the timer's own
+  thread and calls the same `run_locked()` helper as the workers, so it obeys every
+  rule above: sends under the lock, and failed sends handled after the lock is
+  released.
+- **The callback re-checks under the lock.** `cancel()` cannot stop a timer whose
+  callback has already started and is blocked waiting for `game_lock`. So the first
+  thing the callback does under the lock is check that it is still the current timer
+  for that role. If a reconnect or `CLEANUP` replaced or removed it, the callback logs
+  "fired after it was cancelled" and does nothing (race 6 in Section 6).
+- **No lock is held while waiting.** The timer sleeps without holding `game_lock`, so
+  the remaining player can keep playing during the grace period.
 
 ---
 
@@ -287,9 +328,10 @@ turns each one into a safe, serial sequence.
 |---|---|---|---|
 | 1 | **Both final `MOVE`s arrive at the same moment.** player1 and player2 are both in `AWAITING_MOVES` and send their `MOVE`s at the same time. | Thread A locks in player1, thread B locks in player2, then **both** check "both locked in?", both see `true`, and both resolve the round. Damage is applied twice and `round` is incremented twice. | The lock-in and the "both locked in?" check are one atomic step. Whichever thread gets the lock first sees only its own player locked in and releases without resolving. The second thread sees both locked in and resolves. **Exactly one thread resolves the round.** |
 | 2 | **A player double-sends `MOVE`.** A client sends two `MOVE` lines back to back. | The "already locked in?" check and the write are separate steps, so the second `MOVE` could pass the check and overwrite the first. | The check and the write happen together under the lock. The second `MOVE` finds that player's region already locked in and gets `ERROR OUT_OF_TURN`. **The first move stands.** If the opponent's thread resolved the round between the two lines, the second `MOVE` is checked against the new round's state, never against a half-updated one. |
-| 3 | **One player disconnects while the other's `MOVE` is resolving.** player2's thread is inside `EVALUATE_ROUND` when player1's socket closes. | player1's `on_player_left()` runs `CLEANUP` and clears the teams in the middle of damage calculation, which crashes the resolver or broadcasts garbage. | player1's `on_player_left()` blocks on `game_lock` until player2's critical section finishes, including its broadcast. It then sees the **current** state: if the game is still running it forfeits to player2, and if the round already ended the game it finds the server back in `WAITING_FOR_PLAYERS` and just removes player1 from the lobby. |
-| 4 | **Both players disconnect at nearly the same time.** | Both `on_player_left()` calls see an in-game state, both send `GAME_OVER`, both update the match record, and both run `CLEANUP`. | The first `on_player_left()` to get the lock sees an in-game state, applies the forfeit, and moves to `CLEANUP` → `WAITING_FOR_PLAYERS`. Its `GAME_OVER` send to the other player may fail, and that failure is deferred as in Section 5.5. The second call sees `WAITING_FOR_PLAYERS` and only removes that player from the lobby. **`GAME_OVER`, the record update, and `CLEANUP` happen exactly once.** |
-| 5 | **Two clients `CONNECT` at once.** | Both threads read "lobby is empty", both assign themselves `player1`, and both get `LOBBY_WAIT`, so the game never starts. | Registration and role assignment happen under the lock. The first `CONNECT` processed becomes `player1` and gets `LOBBY_WAIT`. The second sees one player waiting, becomes `player2`, and triggers `GAME_START`. **Both cannot become `player1`.** Roles follow lobby queue order ([protocol_blueprint.md §3.4](protocol_blueprint.md#34-player-roles)). For the first game, that is the order in which `CONNECT`s are processed under `game_lock`. |
+| 3 | **One player disconnects while the other's `MOVE` is resolving.** player2's thread is inside `EVALUATE_ROUND` when player1's socket closes. | player1's disconnect handler runs `CLEANUP` (or marks the player while the resolver is reading the flags) in the middle of damage calculation, which crashes the resolver or broadcasts garbage. | player1's handler blocks on `game_lock` until player2's critical section finishes, including its broadcast. It then sees the **current** state. If the game is still running, a `DISCONNECT` forfeits to player2, and a FIN / RST marks player1 `TEMPORARILY_DISCONNECTED` with the just-resolved state intact. If the round already ended the game, it finds the server back in `WAITING_FOR_PLAYERS` and just removes player1 from the lobby. |
+| 4 | **Both players disconnect at nearly the same time.** | Both handlers see an in-game state with the opponent still connected. With `DISCONNECT`s, both send `GAME_OVER`, both update the match record, and both run `CLEANUP`. With abrupt drops, both start a grace timer, so the game is later forfeited instead of abandoned. | The first handler to get the lock acts on the full in-game state. **Two `DISCONNECT`s:** the first forfeits and moves to `CLEANUP` → `WAITING_FOR_PLAYERS`. The second sees `WAITING_FOR_PLAYERS` and only removes that player from the lobby. **Two abrupt drops:** the first marks its player `TEMPORARILY_DISCONNECTED`, and the second sees that flag and abandons the game (timers cancelled, no record change). Either way **`CLEANUP` happens exactly once and the record changes at most once.** |
+| 5 | **Two clients `CONNECT` at once.** | Both threads read "lobby is empty", both assign themselves `player1`, and both get `LOBBY_WAIT`, so the game never starts. | Registration and role assignment happen under the lock. The first `CONNECT` processed becomes `player1` and gets `LOBBY_WAIT`. The second sees one player waiting, becomes `player2`, and triggers `GAME_START`. **Both cannot become `player1`.** Roles follow lobby queue order ([sprint_1_protocol.md §3.4](sprint_1_protocol.md#34-player-roles)). For the first game, that is the order in which `CONNECT`s are processed under `game_lock`. |
+| 6 | **A reconnect arrives at the same moment the grace timer fires** (Sprint 5). player1 dropped about 60 s ago. Its new connection's `CONNECT` and its grace timer's callback both try to take `game_lock`. | The timer forfeits and runs `CLEANUP` while the reconnect re-attaches the socket and sends `STATE_RESUME`. The player is told the game resumed after it was already lost, or the record shows a loss for a game that continues. | Exactly one of them gets the lock first. **Reconnect first:** it cancels the timer, removes it from the timer table, clears the flag, and sends `STATE_RESUME`. When the callback then gets the lock, it sees that it is no longer the current timer for player1 and does nothing. **Timer first:** it forfeits and runs `CLEANUP` → `WAITING_FOR_PLAYERS`. When the `CONNECT` then gets the lock, there is no disconnected seat to rejoin, so it is an ordinary lobby join and gets `LOBBY_WAIT`. **The game is either resumed or forfeited, never both.** |
 
 ---
 
@@ -316,7 +358,7 @@ Because validation and mutation happen in the same critical section (Section 5.3
 no other thread can change the sender's region between the check and the write.
 
 The full list of rejection cases and their error codes is in the edge-case table in
-[fsm_specification.md §3](fsm_specification.md#3-edge-case-transitions) and is not
+[sprint_1_fsm.md §3](sprint_1_fsm.md#3-edge-case-transitions) and is not
 repeated here.
 
 ---
@@ -353,7 +395,7 @@ they receive.
 - **In memory only.** Restarting the server erases all records. Nothing is written to disk.
 
 The schema changes for `STATE_UPDATE.remaining` and `GAME_OVER.record` are recorded
-in [protocol_blueprint.md](protocol_blueprint.md) (see its Changelog).
+in [sprint_1_protocol.md](sprint_1_protocol.md) (see its Changelog).
 
 ---
 
@@ -433,4 +475,79 @@ sequenceDiagram
    player2 sends a valid `MOVE`.
 
 If any `sendall()` in steps 2, 4–8 fails, the failed player is recorded and handled
-by `on_player_left()` after the lock is released (Section 5.5).
+by `on_player_dropped()` after the lock is released (Section 5.5).
+
+---
+
+## 10. Sequence Diagram: Disconnect, Grace Period, Reconnect (Sprint 5)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C1 as Client 1 (player1, Red)
+    participant S as Game Server
+    participant T as Grace Timer
+    participant C2 as Client 2 (player2, Blue)
+
+    Note over C1,C2: Round N, Red has already locked in its MOVE
+
+    C1-xS: connection drops (FIN or RST, no DISCONNECT)
+    Note over S: acquire game_lock<br>mark player1 TEMPORARILY_DISCONNECTED<br>keep team, HP, status, readiness, locked-in move<br>shut down the dead socket
+    S->>T: start 60s grace timer
+    S->>C2: STATE_UPDATE with notice (Red disconnected, waiting up to 60s)
+    Note over S: release game_lock
+
+    opt Blue acts during the grace period
+        C2->>S: MOVE
+        Note over S: acquire game_lock, validate, lock in player2<br>round resolves only if both are locked in<br>broadcasts skip player1<br>release game_lock
+    end
+
+    alt Red rejoins within 60s
+        C1->>S: new TCP connection, CONNECT with player_name Red
+        Note over S: acquire game_lock<br>name matches the TEMPORARILY_DISCONNECTED player1
+        S->>T: cancel timer
+        Note over S: attach the new socket to player1, clear the flag
+        S->>C1: STATE_RESUME (role player1, both teams, round, active, awaiting, remaining, notice)
+        S->>C2: STATE_RESUME (role player2, same state from its side, notice)
+        Note over S: release game_lock
+    else grace timer fires first
+        T->>S: callback acquires game_lock, player1 still disconnected
+        Note over S: update match record once
+        S->>C2: GAME_OVER (result FORFEIT, winner player2, record)
+        Note over S: CLEANUP, then WAITING_FOR_PLAYERS<br>release game_lock
+    end
+```
+
+**Step-by-step** (numbers match the diagram's message numbers):
+
+1. **Red's connection drops** without a `DISCONNECT` (Ctrl-C, killed process, cable
+   pulled). Red's worker sees `b""` or an exception. A failed send to Red during a
+   broadcast leads to the same place (Section 5.5). Under `game_lock`, the server
+   marks player1 `TEMPORARILY_DISCONNECTED`, keeps every piece of game state, and
+   shuts the dead socket down.
+2. **Grace timer started.** A daemon `threading.Timer` for 60 s is created and started
+   while the lock is still held, so the flag and the timer appear together.
+3. **Notice to Blue.** Blue gets a `STATE_UPDATE` with `events: []` and
+   `notice: "Red disconnected. Waiting up to 60s for them to reconnect..."`. The lock
+   is then released.
+4. **Blue may keep playing.** A `MOVE` or `SWITCH` from Blue is validated and applied
+   as usual. Because Red locked in before dropping, Blue's `MOVE` completes the round
+   and it resolves. The resulting `STATE_UPDATE` goes to Blue only, because
+   broadcasts skip a disconnected player.
+5. **Red rejoins.** The relaunched client sends `CONNECT` with the same `player_name`.
+   Under `game_lock` the server sees that the name matches the disconnected player1.
+6. **Timer cancelled** and removed from the timer table, still under the lock. If its
+   callback was already waiting for the lock, it will find itself stale and do nothing
+   (race 6).
+7. **`STATE_RESUME` to Red**, built from the current state: role, both full teams with
+   current HP and status, round, active Pokémon, `awaiting`, remaining counts, and
+   `notice: "Red reconnected. Resuming round N."`. Red's client rebuilds its view and
+   prompts according to `awaiting`.
+8. **`STATE_RESUME` to Blue**, the same state from Blue's side, sent before the lock is
+   released so no other thread can change anything between the two copies.
+9. **Alternative: the grace timer fires first.** Its callback takes `game_lock` and
+   confirms that it is still the current timer and that player1 is still disconnected.
+10. **Forfeit.** The match record is updated once (Blue +1 win, Red +1 loss), Blue gets
+    `GAME_OVER` with `result: "FORFEIT"`, and the server runs `CLEANUP` (Blue goes back
+    into the lobby queue, Red does not) and returns to `WAITING_FOR_PLAYERS`.
+
